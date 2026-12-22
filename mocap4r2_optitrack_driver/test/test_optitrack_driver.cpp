@@ -282,8 +282,10 @@ TEST_P(OptitrackDriverTest, unicast_survives_the_server_client_timeout)
   ASSERT_EQ(d->get_current_state().id(), State::PRIMARY_STATE_INACTIVE);
   EXPECT_EQ(server_->clients(), 1u);
 
-  // Inactive for longer than the timeout: activation registers again.
-  ASSERT_TRUE(spin_until([&] {return server_->clients() == 0;}, 6s));
+  // Inactive for longer than the timeout. The open backend sends keep-alives only
+  // while active: it is dropped and activation registers again. The SDK always does.
+  spin_until([] {return false;}, 4s);
+  EXPECT_EQ(server_->clients(), backend() == "open" ? 0u : 1u);
   d->trigger_transition(Transition::TRANSITION_ACTIVATE);
   ASSERT_EQ(d->get_current_state().id(), State::PRIMARY_STATE_ACTIVE);
   int32_t n = 0;
