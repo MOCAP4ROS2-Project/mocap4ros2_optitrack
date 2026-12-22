@@ -18,6 +18,7 @@
 #include <netinet/in.h>
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -29,6 +30,8 @@ namespace mocap4r2_optitrack_driver
 {
 
 // Minimal NatNet server (a stand-in for Motive) for tests and setup checks.
+// Unicast as Motive: data goes to the address that sent MSG_CONNECT, in the
+// bitstream it asked for, while keep-alives keep arriving from that address.
 class FakeNatNetServer
 {
 public:
@@ -41,14 +44,16 @@ public:
     std::string multicast_address{"239.255.42.99"};
     natnet::Version version{4, 4};
     uint64_t clock_frequency{10000000};
+    // Unicast clients silent for this long are dropped, as Motive does.
+    std::chrono::milliseconds client_timeout{10000};
   };
 
   FakeNatNetServer(const Config & config, const natnet::DataDescriptions & descriptions);
   ~FakeNatNetServer();
 
-  // Send a frame to the clients (unicast) or the multicast group.
+  // Send a frame to the clients (unicast, each in its bitstream) or the multicast group.
   void send_frame(const natnet::FrameData & frame);
-  // Send raw bytes as a frame (malformed data tests).
+  // Send raw bytes to the clients or the group (malformed data tests).
   void send_raw(const std::vector<uint8_t> & bytes);
 
   void set_descriptions(const natnet::DataDescriptions & d);
@@ -58,14 +63,26 @@ public:
   natnet::Version requested_version() const;
 
 private:
+  struct Client
+  {
+    sockaddr_in address;
+    natnet::Version version;
+    std::chrono::steady_clock::time_point seen;
+  };
+
   void command_loop();
+  // Bitstream for a client that asked for `requested`.
+  natnet::Version negotiated(const natnet::Version & requested) const;
+  // Both with mutex_ held.
+  void drop_silent_clients();
+  Client * find(const sockaddr_in & address);
 
   Config config_;
   int command_fd_{-1};
   int data_fd_{-1};
   mutable std::mutex mutex_;
   natnet::DataDescriptions descriptions_;
-  std::vector<sockaddr_in> clients_;
+  std::vector<Client> clients_;
   natnet::Version requested_;
   std::atomic<int> connects_{0};
   std::atomic<int> descriptions_requests_{0};

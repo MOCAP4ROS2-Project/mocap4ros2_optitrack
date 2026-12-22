@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -48,7 +49,7 @@ public:
   // Ask for the data descriptions. Requires connect().
   natnet::DataDescriptions request_descriptions() override;
 
-  // Open the data socket and start the receive thread.
+  // Start the receive thread. Unicast registers again with the server (it may throw).
   void start(FrameCallback on_frame, ErrorCallback on_error = nullptr) override;
   void stop() override;
   bool running() const {return running_;}
@@ -56,22 +57,29 @@ public:
   // Stop and close everything (idempotent).
   void disconnect() override;
 
+  // Bitstream of the frames: the one of the server, capped in unicast to the requested one.
   const natnet::Version & version() const {return version_;}
   bool multicast() const override {return multicast_;}
   std::string name() const override {return "open";}
 
 private:
   std::vector<uint8_t> command(const std::vector<uint8_t> & request, uint16_t expected);
-  void open_data_socket();
+  void handshake();
+  void open_multicast_socket();
   void receive_loop();
 
   Config config_;
-  int command_fd_{-1};
-  int data_fd_{-1};
+  int command_fd_{-1};  // commands, and data in unicast
+  int data_fd_{-1};     // multicast data
   natnet::ServerInfo info_;
   natnet::Version version_;
   bool multicast_{true};
   std::mutex command_mutex_;
+  // Answer handed over by the receive thread while it owns the command socket.
+  std::mutex reply_mutex_;
+  std::condition_variable reply_cv_;
+  uint16_t expected_reply_{0};
+  std::vector<uint8_t> reply_;
   std::thread thread_;
   std::atomic<bool> running_{false};
   FrameCallback on_frame_;
