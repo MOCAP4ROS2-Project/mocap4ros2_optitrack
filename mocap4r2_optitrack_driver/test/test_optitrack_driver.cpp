@@ -14,8 +14,13 @@
 
 #include <gtest/gtest.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -30,6 +35,7 @@
 #include "mocap4r2_interfaces/msg/rigid_bodies.hpp"
 #include "mocap4r2_optitrack_driver/fake_natnet_server.hpp"
 #include "mocap4r2_optitrack_driver/natnet_backend.hpp"
+#include "mocap4r2_optitrack_driver/natnet_client.hpp"
 #include "mocap4r2_optitrack_driver/optitrack_driver.hpp"
 #include "rclcpp/rclcpp.hpp"
 
@@ -39,6 +45,7 @@ using lifecycle_msgs::msg::Transition;
 using mocap4r2_interfaces::msg::Markers;
 using mocap4r2_interfaces::msg::RigidBodies;
 using mocap4r2_optitrack_driver::FakeNatNetServer;
+using mocap4r2_optitrack_driver::NatNetClient;
 using mocap4r2_optitrack_driver::OptitrackDriver;
 namespace natnet = mocap4r2_optitrack_driver::natnet;
 
@@ -110,12 +117,16 @@ protected:
     server_.reset();
   }
 
-  void start_server(bool multicast = false)
+  void start_server(
+    bool multicast = false, natnet::Version version = {4, 4},
+    std::chrono::milliseconds client_timeout = 10s)
   {
     FakeNatNetServer::Config c;
     c.command_port = port_;
     c.data_port = static_cast<uint16_t>(port_ + 1);
     c.multicast = multicast;
+    c.version = version;
+    c.client_timeout = client_timeout;
     server_ = std::make_unique<FakeNatNetServer>(c, robot_descriptions());
   }
 
@@ -192,6 +203,7 @@ TEST_P(OptitrackDriverTest, unicast_stream_end_to_end)
   EXPECT_GE(server_->description_requests(), 1);
   if (backend() == "open") {
     EXPECT_EQ(server_->requested_version().major, 4);
+    EXPECT_EQ(server_->requested_version().minor, 5);
   }
 
   d->trigger_transition(Transition::TRANSITION_ACTIVATE);
@@ -230,6 +242,83 @@ TEST_P(OptitrackDriverTest, unicast_stream_end_to_end)
     executor_.spin_some(10ms);
   }
   EXPECT_EQ(bodies_.size(), count);
+}
+
+TEST_P(OptitrackDriverTest, unicast_bitstream_is_negotiated)
+{
+  if (backend() != "open") {
+    GTEST_SKIP() << "the SDK negotiates its own bitstream";
+  }
+  // Older servers stream their own bitstream; newer ones (Motive 3.5 is 4.5) the requested.
+  const std::vector<natnet::Version> versions = {{3, 1}, {4, 1}, {4, 4}, {4, 5}, {4, 6}, {5, 0}};
+  for (const auto & v : versions) {
+    SCOPED_TRACE("NatNet " + std::to_string(v.major) + "." + std::to_string(v.minor));
+    start_server(false, v);
+    auto d = make_driver();
+    d->trigger_transition(Transition::TRANSITION_CONFIGURE);
+    ASSERT_EQ(d->get_current_state().id(), State::PRIMARY_STATE_INACTIVE);
+    d->trigger_transition(Transition::TRANSITION_ACTIVATE);
+    ASSERT_EQ(d->get_current_state().id(), State::PRIMARY_STATE_ACTIVE);
+    bodies_.clear();
+    int32_t n = 0;
+    ASSERT_TRUE(stream_until([&] {return bodies_.size() >= 3;}, n));
+    const auto & rb = bodies_.back().rigid_bodies.at(0);
+    EXPECT_EQ(rb.name, "robot");
+    EXPECT_TRUE(rb.tracking_valid);
+    EXPECT_NEAR(rb.pose.position.y, 2.0, 1e-6);
+    executor_.remove_node(d->get_node_base_interface());
+    d.reset();
+    driver_.reset();
+    server_.reset();
+  }
+}
+
+TEST_P(OptitrackDriverTest, unicast_survives_the_server_client_timeout)
+{
+  // The server forgets a client after 2.5 s without keep-alives from its address.
+  start_server(false, {4, 4}, 2500ms);
+  auto d = make_driver();
+  d->trigger_transition(Transition::TRANSITION_CONFIGURE);
+  ASSERT_EQ(d->get_current_state().id(), State::PRIMARY_STATE_INACTIVE);
+  EXPECT_EQ(server_->clients(), 1u);
+
+  // Inactive for longer than the timeout. The open backend sends keep-alives only
+  // while active: it is dropped and activation registers again. The SDK always does.
+  spin_until([] {return false;}, 4s);
+  EXPECT_EQ(server_->clients(), backend() == "open" ? 0u : 1u);
+  d->trigger_transition(Transition::TRANSITION_ACTIVATE);
+  ASSERT_EQ(d->get_current_state().id(), State::PRIMARY_STATE_ACTIVE);
+  int32_t n = 0;
+  ASSERT_TRUE(stream_until([&] {return !bodies_.empty();}, n));
+
+  // Active for longer than the timeout: keep-alives hold the registration.
+  const auto end = std::chrono::steady_clock::now() + 4s;
+  while (std::chrono::steady_clock::now() < end) {
+    server_->send_frame(frame(++n));
+    executor_.spin_some(10ms);
+  }
+  EXPECT_EQ(server_->clients(), 1u);
+  bodies_.clear();
+  ASSERT_TRUE(stream_until([&] {return !bodies_.empty();}, n));
+}
+
+TEST_P(OptitrackDriverTest, frames_sent_while_inactive_are_not_published)
+{
+  start_server();
+  auto d = make_driver();
+  d->trigger_transition(Transition::TRANSITION_CONFIGURE);
+  ASSERT_EQ(d->get_current_state().id(), State::PRIMARY_STATE_INACTIVE);
+  // Motive streams from the connection on: these wait in the socket of the client.
+  for (int32_t i = 1; i <= 200; i++) {
+    server_->send_frame(frame(i));
+  }
+  d->trigger_transition(Transition::TRANSITION_ACTIVATE);
+  ASSERT_EQ(d->get_current_state().id(), State::PRIMARY_STATE_ACTIVE);
+  int32_t n = 1000;
+  ASSERT_TRUE(stream_until([&] {return bodies_.size() >= 5;}, n));
+  for (const auto & b : bodies_) {
+    EXPECT_GT(b.frame_number, 1000u);
+  }
 }
 
 TEST_P(OptitrackDriverTest, malformed_frames_do_not_stop_the_stream)
@@ -339,6 +428,128 @@ TEST_P(OptitrackDriverTest, multicast_stream)
     GTEST_SKIP() << "multicast loopback delivers no data here";
   }
   EXPECT_EQ(bodies_.back().rigid_bodies[0].name, "robot");
+}
+
+// Unicast: commands and data share one socket; answers must not be lost among frames.
+TEST(NatNetClientTest, commands_while_streaming_unicast)
+{
+  FakeNatNetServer::Config c;
+  c.command_port = random_port();
+  c.data_port = static_cast<uint16_t>(c.command_port + 1);
+  c.version = {4, 5};
+  FakeNatNetServer server(c, robot_descriptions());
+
+  NatNetClient::Config config;
+  config.local_address = "127.0.0.1";
+  config.command_port = c.command_port;
+  config.connection = NatNetClient::Connection::UNICAST;
+  config.timeout = 1000ms;
+  NatNetClient client(config);
+  client.connect();
+  EXPECT_EQ(client.version().major, 4);
+  EXPECT_EQ(client.version().minor, 5);
+
+  std::atomic<int> frames{0}, errors{0};
+  client.start(
+    [&](natnet::FrameData &&) {frames++;}, [&](const std::string &) {errors++;});
+  std::atomic<bool> streaming{true};
+  std::thread sender([&] {
+      int32_t n = 0;
+      while (streaming) {
+        server.send_frame(frame(++n));
+        std::this_thread::sleep_for(200us);
+      }
+    });
+
+  for (int i = 0; i < 200; i++) {
+    server.set_descriptions(robot_descriptions("robot" + std::to_string(i)));
+    const auto d = client.request_descriptions();
+    ASSERT_EQ(d.rigid_bodies.size(), 1u) << i;
+    EXPECT_EQ(d.rigid_bodies[0].name, "robot" + std::to_string(i));
+  }
+  EXPECT_GT(frames, 0);
+
+  // Stop and start with a command in flight from another thread.
+  std::atomic<int> answered{0}, failed{0};
+  std::thread asker([&] {
+      for (int i = 0; i < 100; i++) {
+        try {
+          client.request_descriptions();
+          answered++;
+        } catch (const std::exception &) {
+          failed++;
+        }
+      }
+    });
+  for (int i = 0; i < 20; i++) {
+    client.stop();
+    client.start(
+      [&](natnet::FrameData &&) {frames++;}, [&](const std::string &) {errors++;});
+  }
+  asker.join();
+  EXPECT_EQ(answered, 100);
+  EXPECT_EQ(failed, 0);
+
+  streaming = false;
+  sender.join();
+  client.disconnect();
+  EXPECT_EQ(errors, 0);
+  // MSG_DISCONNECT removes the registration.
+  const auto end = std::chrono::steady_clock::now() + 2s;
+  while (server.clients() > 0 && std::chrono::steady_clock::now() < end) {
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_EQ(server.clients(), 0u);
+}
+
+// Keep-alives from an address that never connected do not start a unicast stream.
+TEST(FakeNatNetServerTest, only_connected_addresses_are_clients)
+{
+  FakeNatNetServer::Config c;
+  c.command_port = random_port();
+  c.client_timeout = 500ms;
+  FakeNatNetServer server(c, robot_descriptions());
+
+  const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  ASSERT_GE(fd, 0);
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(c.command_port);
+  inet_pton(AF_INET, "127.0.0.1", &to.sin_addr);
+  const auto send = [&](const std::vector<uint8_t> & bytes) {
+      sendto(fd, bytes.data(), bytes.size(), 0, reinterpret_cast<sockaddr *>(&to), sizeof(to));
+      std::this_thread::sleep_for(100ms);
+    };
+  const auto keepalive = natnet::make_simple_request(natnet::MSG_KEEPALIVE);
+
+  send(keepalive);
+  EXPECT_EQ(server.clients(), 0u);
+  send(natnet::make_connect_request({4, 1}));
+  EXPECT_EQ(server.clients(), 1u);
+  EXPECT_EQ(server.requested_version().minor, 1);
+  for (int i = 0; i < 8; i++) {
+    send(keepalive);  // 0.8 s, longer than the timeout
+  }
+  EXPECT_EQ(server.clients(), 1u);
+
+  // Frames come in the requested bitstream.
+  server.send_frame(frame(7));
+  std::vector<uint8_t> buf(65507);
+  pollfd p{fd, POLLIN, 0};
+  ssize_t n = 0;
+  uint16_t id = 0;
+  while (id != natnet::MSG_FRAMEOFDATA && poll(&p, 1, 1000) > 0) {
+    n = recv(fd, buf.data(), buf.size(), 0);  // the server info comes first
+    id = n >= 4 ? natnet::parse_header(buf.data(), static_cast<size_t>(n)).id : 0;
+  }
+  ASSERT_EQ(id, natnet::MSG_FRAMEOFDATA);
+  EXPECT_EQ(natnet::parse_frame(buf.data(), static_cast<size_t>(n), {4, 1}).frame_number, 7);
+
+  std::this_thread::sleep_for(700ms);  // silent: dropped
+  EXPECT_EQ(server.clients(), 0u);
+  send(keepalive);
+  EXPECT_EQ(server.clients(), 0u);
+  close(fd);
 }
 
 std::vector<std::string> backends()

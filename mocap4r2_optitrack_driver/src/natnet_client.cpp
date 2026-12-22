@@ -37,7 +37,7 @@ constexpr size_t kMaxPacket = 65507;
 constexpr uint16_t kDefaultDataPort = 1511;
 constexpr char kDefaultMulticast[] = "239.255.42.99";
 // Bitstream requested in unicast: newest one this parser knows.
-constexpr natnet::Version kRequestedVersion{4, 4};
+constexpr natnet::Version kRequestedVersion{4, 5};
 
 in_addr to_addr(const std::string & ip, const char * what)
 {
@@ -115,17 +115,37 @@ NatNetClient::command(const std::vector<uint8_t> & request, uint16_t expected)
   std::lock_guard<std::mutex> lock(command_mutex_);
   const auto server = endpoint(to_addr(config_.server_address, "server_address"),
       config_.command_port);
+  const auto deadline = std::chrono::steady_clock::now() + config_.timeout;
+  const auto no_answer = [this] {
+      return std::runtime_error(
+        "no answer from NatNet server " + config_.server_address + ":" +
+        std::to_string(config_.command_port));
+    };
+
+  // Unicast streaming: the receive thread owns the socket and hands the answer over.
+  const bool routed = running_ && !multicast_;
+  if (routed) {
+    std::lock_guard<std::mutex> reply_lock(reply_mutex_);
+    expected_reply_ = expected;
+    reply_.clear();
+  }
   send_to(command_fd_, request, server);
+  if (routed) {
+    std::unique_lock<std::mutex> reply_lock(reply_mutex_);
+    reply_cv_.wait_until(reply_lock, deadline, [this] {return !reply_.empty();});
+    expected_reply_ = 0;
+    if (reply_.empty()) {
+      throw no_answer();
+    }
+    return std::move(reply_);
+  }
 
   std::vector<uint8_t> buf(kMaxPacket);
-  const auto deadline = std::chrono::steady_clock::now() + config_.timeout;
   while (true) {
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
       deadline - std::chrono::steady_clock::now()).count();
     if (left <= 0) {
-      throw std::runtime_error(
-              "no answer from NatNet server " + config_.server_address + ":" +
-              std::to_string(config_.command_port));
+      throw no_answer();
     }
     pollfd p{command_fd_, POLLIN, 0};
     const int r = poll(&p, 1, static_cast<int>(left));
@@ -147,19 +167,16 @@ NatNetClient::command(const std::vector<uint8_t> & request, uint16_t expected)
   }
 }
 
-natnet::ServerInfo
-NatNetClient::connect()
+void
+NatNetClient::handshake()
 {
-  if (command_fd_ < 0) {
-    command_fd_ = udp_socket(to_addr(config_.local_address, "local_address"), 0, false);
-  }
   const auto reply = command(natnet::make_connect_request(kRequestedVersion),
       natnet::MSG_SERVERINFO);
   info_ = natnet::parse_server_info(reply.data(), reply.size());
-  version_ = info_.version();
-  if (version_.major < 3) {
+  const auto server = info_.version();
+  if (server.major < 3) {
     throw std::runtime_error(
-            "NatNet " + std::to_string(version_.major) + "." + std::to_string(version_.minor) +
+            "NatNet " + std::to_string(server.major) + "." + std::to_string(server.minor) +
             " is not supported (3.0 or newer required)");
   }
   switch (config_.connection) {
@@ -167,6 +184,19 @@ NatNetClient::connect()
     case Connection::UNICAST: multicast_ = false; break;
     case Connection::AUTO: multicast_ = info_.has_connection_info ? info_.multicast : true; break;
   }
+  // Unicast: a newer server streams the requested bitstream. Multicast: always its own.
+  const bool capped = !multicast_ &&
+    server.at_least(kRequestedVersion.major, kRequestedVersion.minor);
+  version_ = capped ? kRequestedVersion : server;
+}
+
+natnet::ServerInfo
+NatNetClient::connect()
+{
+  if (command_fd_ < 0) {
+    command_fd_ = udp_socket(to_addr(config_.local_address, "local_address"), 0, false);
+  }
+  handshake();
   return info_;
 }
 
@@ -182,33 +212,27 @@ NatNetClient::request_descriptions()
 }
 
 void
-NatNetClient::open_data_socket()
+NatNetClient::open_multicast_socket()
 {
-  const auto local = to_addr(config_.local_address, "local_address");
-  if (multicast_) {
-    uint16_t port = config_.data_port;
-    if (port == 0) {
-      port = info_.has_connection_info && info_.data_port ? info_.data_port : kDefaultDataPort;
-    }
-    std::string group = config_.multicast_address;
-    if (group.empty()) {
-      char buf[INET_ADDRSTRLEN];
-      group = info_.has_connection_info ?
-        inet_ntop(AF_INET, info_.multicast_address.data(), buf, sizeof(buf)) : kDefaultMulticast;
-    }
-    data_fd_ = udp_socket(in_addr{INADDR_ANY}, port, true);
-    ip_mreq mreq{};
-    mreq.imr_multiaddr = to_addr(group, "multicast_address");
-    mreq.imr_interface = local;
-    if (setsockopt(data_fd_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
-      const auto e = sys_error("join multicast group " + group);
-      close(data_fd_);
-      data_fd_ = -1;
-      throw e;
-    }
-  } else {
-    // Unicast: the server streams to the address that sends keep-alives.
-    data_fd_ = udp_socket(local, 0, false);
+  uint16_t port = config_.data_port;
+  if (port == 0) {
+    port = info_.has_connection_info && info_.data_port ? info_.data_port : kDefaultDataPort;
+  }
+  std::string group = config_.multicast_address;
+  if (group.empty()) {
+    char buf[INET_ADDRSTRLEN];
+    group = info_.has_connection_info ?
+      inet_ntop(AF_INET, info_.multicast_address.data(), buf, sizeof(buf)) : kDefaultMulticast;
+  }
+  data_fd_ = udp_socket(in_addr{INADDR_ANY}, port, true);
+  ip_mreq mreq{};
+  mreq.imr_multiaddr = to_addr(group, "multicast_address");
+  mreq.imr_interface = to_addr(config_.local_address, "local_address");
+  if (setsockopt(data_fd_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+    const auto e = sys_error("join multicast group " + group);
+    close(data_fd_);
+    data_fd_ = -1;
+    throw e;
   }
 }
 
@@ -223,8 +247,19 @@ NatNetClient::start(FrameCallback on_frame, ErrorCallback on_error)
   }
   on_frame_ = std::move(on_frame);
   on_error_ = std::move(on_error);
-  if (data_fd_ < 0) {
-    open_data_socket();
+  if (!multicast_) {
+    // The server drops unicast clients that stop sending keep-alives: register again.
+    handshake();
+  }
+  if (multicast_ && data_fd_ < 0) {
+    open_multicast_socket();
+  }
+  std::lock_guard<std::mutex> lock(command_mutex_);
+  if (!multicast_) {
+    // Unicast data arrives where MSG_CONNECT was sent from: drop frames queued while stopped.
+    std::vector<uint8_t> stale(kMaxPacket);
+    while (recv(command_fd_, stale.data(), stale.size(), MSG_DONTWAIT) >= 0) {
+    }
   }
   running_ = true;
   thread_ = std::thread(&NatNetClient::receive_loop, this);
@@ -237,29 +272,36 @@ NatNetClient::receive_loop()
   const auto server = endpoint(to_addr(config_.server_address, "server_address"),
       config_.command_port);
   const auto keepalive = natnet::make_simple_request(natnet::MSG_KEEPALIVE);
+  const int fd = multicast_ ? data_fd_ : command_fd_;
   auto next_keepalive = std::chrono::steady_clock::now();
 
   while (running_) {
     if (!multicast_ && std::chrono::steady_clock::now() >= next_keepalive) {
       try {
-        send_to(data_fd_, keepalive, server);
+        send_to(fd, keepalive, server);
       } catch (const std::exception & e) {
         if (on_error_) {on_error_(e.what());}
       }
       next_keepalive = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     }
-    pollfd p{data_fd_, POLLIN, 0};
+    pollfd p{fd, POLLIN, 0};
     const int r = poll(&p, 1, 100);
     if (r <= 0) {
       continue;
     }
-    const ssize_t n = recv(data_fd_, buf.data(), buf.size(), 0);
+    const ssize_t n = recv(fd, buf.data(), buf.size(), 0);
     if (n < 4) {
       continue;
     }
     try {
       const auto h = natnet::parse_header(buf.data(), static_cast<size_t>(n));
       if (h.id != natnet::MSG_FRAMEOFDATA) {
+        // Unicast shares the socket with the commands: hand over the awaited answer.
+        std::lock_guard<std::mutex> lock(reply_mutex_);
+        if (!multicast_ && h.id == expected_reply_ && reply_.empty()) {
+          reply_.assign(buf.begin(), buf.begin() + n);
+          reply_cv_.notify_all();
+        }
         continue;
       }
       auto frame = natnet::parse_frame(buf.data(), static_cast<size_t>(n), version_);
@@ -275,6 +317,8 @@ NatNetClient::receive_loop()
 void
 NatNetClient::stop()
 {
+  // A command in flight ends first: its answer comes through the receive thread.
+  std::lock_guard<std::mutex> lock(command_mutex_);
   running_ = false;
   if (thread_.joinable()) {
     thread_.join();

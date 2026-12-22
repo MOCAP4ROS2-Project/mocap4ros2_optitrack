@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
@@ -91,7 +92,41 @@ size_t
 FakeNatNetServer::clients() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  return clients_.size();
+  const auto now = std::chrono::steady_clock::now();
+  return static_cast<size_t>(std::count_if(
+           clients_.begin(), clients_.end(),
+           [&](const Client & c) {return now - c.seen <= config_.client_timeout;}));
+}
+
+natnet::Version
+FakeNatNetServer::negotiated(const natnet::Version & requested) const
+{
+  // Only unicast honours the requested bitstream, and never above the server's own.
+  const bool older = requested.major > 0 &&
+    !requested.at_least(config_.version.major, config_.version.minor);
+  return !config_.multicast && older ? requested : config_.version;
+}
+
+void
+FakeNatNetServer::drop_silent_clients()
+{
+  const auto now = std::chrono::steady_clock::now();
+  clients_.erase(
+    std::remove_if(
+      clients_.begin(), clients_.end(),
+      [&](const Client & c) {return now - c.seen > config_.client_timeout;}),
+    clients_.end());
+}
+
+FakeNatNetServer::Client *
+FakeNatNetServer::find(const sockaddr_in & address)
+{
+  for (auto & c : clients_) {
+    if (same(c.address, address)) {
+      return &c;
+    }
+  }
+  return nullptr;
 }
 
 natnet::Version
@@ -121,20 +156,22 @@ FakeNatNetServer::command_loop()
     std::vector<uint8_t> reply;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      drop_silent_clients();
+      const auto now = std::chrono::steady_clock::now();
+      Client * client = find(from);
       switch (h.id) {
         case natnet::MSG_CONNECT: {
             connects_++;
-            // The official client receives unicast data where it connects from;
-            // the open one registers its data socket with keep-alives.
-            bool known = false;
-            for (const auto & c : clients_) {
-              known |= same(c, from);
-            }
-            if (!known) {
-              clients_.push_back(from);
-            }
+            natnet::Version requested;
             if (n >= 4 + 267) {
-              requested_ = {buf[4 + 265], buf[4 + 266]};
+              requested = {buf[4 + 265], buf[4 + 266]};
+            }
+            requested_ = requested;
+            // Unicast data goes to this address, in the bitstream it asks for.
+            if (client) {
+              *client = {from, negotiated(requested), now};
+            } else {
+              clients_.push_back({from, negotiated(requested), now});
             }
             natnet::ServerInfo info;
             info.app_name = "FakeMotive";
@@ -151,20 +188,19 @@ FakeNatNetServer::command_loop()
           }
         case natnet::MSG_REQUEST_MODELDEF:
           descriptions_requests_++;
-          reply = natnet::encode_model_def(descriptions_, config_.version);
+          reply = natnet::encode_model_def(
+            descriptions_, client ? client->version : config_.version);
           break;
-        case natnet::MSG_KEEPALIVE: {
-            bool known = false;
-            for (const auto & c : clients_) {
-              known |= same(c, from);
-            }
-            if (!known) {
-              clients_.push_back(from);
-            }
-            break;
+        case natnet::MSG_KEEPALIVE:
+          // Keeps a connected client alive; it does not register a new address.
+          if (client) {
+            client->seen = now;
           }
+          break;
         case natnet::MSG_DISCONNECT:
-          clients_.clear();
+          if (client) {
+            clients_.erase(clients_.begin() + (client - clients_.data()));
+          }
           break;
         default:
           break;
@@ -189,16 +225,27 @@ FakeNatNetServer::send_raw(const std::vector<uint8_t> & bytes)
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
+  drop_silent_clients();
   for (const auto & c : clients_) {
     sendto(data_fd_, bytes.data(), bytes.size(), 0,
-      reinterpret_cast<const sockaddr *>(&c), sizeof(c));
+      reinterpret_cast<const sockaddr *>(&c.address), sizeof(c.address));
   }
 }
 
 void
 FakeNatNetServer::send_frame(const natnet::FrameData & frame)
 {
-  send_raw(natnet::encode_frame(frame, config_.version));
+  if (config_.multicast) {
+    send_raw(natnet::encode_frame(frame, config_.version));
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  drop_silent_clients();
+  for (const auto & c : clients_) {
+    const auto bytes = natnet::encode_frame(frame, c.version);
+    sendto(data_fd_, bytes.data(), bytes.size(), 0,
+      reinterpret_cast<const sockaddr *>(&c.address), sizeof(c.address));
+  }
 }
 
 }  // namespace mocap4r2_optitrack_driver
